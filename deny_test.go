@@ -53,7 +53,8 @@ func TestVisibilityAndExclusions(t *testing.T) {
 	if membership(c, "team@example.com", "user@example.com") != "unknown" {
 		t.Fatal("hidden membership")
 	}
-	if !strings.Contains(inspectScope(c, "//cloudresourcemanager.googleapis.com/projects/demo", "x", "a", "")[0], "403") {
+	notes, failed := inspectScope(c, "//cloudresourcemanager.googleapis.com/projects/demo", "x", "a", "")
+	if !failed || !strings.Contains(notes[0], "403") {
 		t.Fatal("hidden list")
 	}
 	r := rule{DeniedPermissions: []string{"example.googleapis.com/items.*"}, ExceptionPermissions: []string{"example.googleapis.com/items.get"}}

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/oauth2/google"
 )
 
 type object = map[string]any
@@ -36,30 +35,73 @@ type Result struct {
 	Evidence                                            Evidence
 }
 type Report struct {
+	NextSteps                                                         []string
 	InsertID, Timestamp, Caller, Service, Method, Target, RequestTime string
 	Checks                                                            []Result
 	Summary                                                           string
 }
 type Options struct {
+	Limit                            int
+	Resource                         string
 	File, Project, Principal, Format string
 	Last                             time.Duration
-	Live, Inspect                    bool
+	Live, Inspect, Diagnose, Verbose bool
 }
 
 func post(c *http.Client, url string, body object, out any) error {
+	return postWithWait(c, url, body, out, time.Sleep)
+}
+func postWithWait(c *http.Client, url string, body object, out any, wait func(time.Duration)) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	resp, err := c.Post(url, "application/json", bytes.NewReader(b))
-	if err != nil {
-		return err
+	for attempt := 0; ; attempt++ {
+		resp, err := c.Post(url, "application/json", bytes.NewReader(b))
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == 200 {
+			defer resp.Body.Close()
+			return json.NewDecoder(resp.Body).Decode(out)
+		}
+		if resp.StatusCode == 403 {
+			var problem struct {
+				Error struct{ Details []struct{ Reason string } }
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&problem)
+			resp.Body.Close()
+			for _, detail := range problem.Error.Details {
+				switch detail.Reason {
+				case "SERVICE_DISABLED":
+					return fmt.Errorf("HTTP 403 SERVICE_DISABLED. Verify the ADC quota project and API availability there. Set GOOGLE_CLOUD_QUOTA_PROJECT to an authorized project")
+				case "USER_PROJECT_DENIED":
+					return fmt.Errorf("HTTP 403 USER_PROJECT_DENIED. Verify serviceusage.services.use on the selected quota project")
+				}
+			}
+			return fmt.Errorf("HTTP 403. Verify the diagnostic caller and API access. This lookup failed independently of the recorded denial")
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 429 || url != "https://logging.googleapis.com/v2/entries:list" {
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if attempt >= 3 {
+			return fmt.Errorf("HTTP 429 after 3 retries. Narrow --last or use --principal, --resource or --limit")
+		}
+		delay := []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}[attempt]
+		h := resp.Header.Get("Retry-After")
+		if d, err := time.ParseDuration(h + "s"); err == nil && d > delay {
+			delay = d
+		}
+		if tm, err := http.ParseTime(h); err == nil && time.Until(tm) > delay {
+			delay = time.Until(tm)
+		}
+		if delay > 90*time.Second {
+			return fmt.Errorf("HTTP 429. Server requested a wait of %s. Retry later", delay)
+		}
+		fmt.Fprintf(os.Stderr, "Logging rate limited (HTTP 429). Retrying page in %s (%d/3)\n", delay, attempt+1)
+		wait(delay)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func readEntries(c *http.Client, o Options) ([]Entry, error) {
@@ -72,6 +114,9 @@ func readEntries(c *http.Client, o Options) ([]Entry, error) {
 		if err = json.Unmarshal(b, &entries); err != nil {
 			return nil, fmt.Errorf("expected JSON array of log entries: %w", err)
 		}
+		if entries == nil {
+			return nil, fmt.Errorf("expected JSON array, got null")
+		}
 		return entries, nil
 	}
 	if !regexp.MustCompile("^[a-zA-Z0-9-]+$").MatchString(o.Project) || o.Last <= 0 {
@@ -82,8 +127,15 @@ func readEntries(c *http.Client, o Options) ([]Entry, error) {
 	if o.Principal != "" {
 		filter += fmt.Sprintf(" AND protoPayload.authenticationInfo.principalEmail=%q", o.Principal)
 	}
-	body := object{"resourceNames": []string{"projects/" + o.Project}, "filter": filter, "orderBy": "timestamp desc", "pageSize": 100}
+	if o.Resource != "" {
+		filter += fmt.Sprintf(" AND protoPayload.resourceName=%q", o.Resource)
+	}
+	seen := map[string]bool{}
+	body := object{"resourceNames": []string{"projects/" + o.Project}, "filter": filter, "orderBy": "timestamp desc", "pageSize": 1000}
 	for {
+		if o.Limit > 0 {
+			body["pageSize"] = min(1000, o.Limit-len(entries))
+		}
 		var page struct {
 			Entries       []Entry
 			NextPageToken string
@@ -92,9 +144,19 @@ func readEntries(c *http.Client, o Options) ([]Entry, error) {
 			return nil, fmt.Errorf("logging query incomplete: %w", err)
 		}
 		entries = append(entries, page.Entries...)
+		if o.Limit > 0 && len(entries) >= o.Limit {
+			if page.NextPageToken != "" || len(entries) > o.Limit {
+				fmt.Fprintln(os.Stderr, "Result limit reached. Older entries may exist.")
+			}
+			return entries[:o.Limit], nil
+		}
 		if page.NextPageToken == "" {
 			return entries, nil
 		}
+		if seen[page.NextPageToken] {
+			return nil, fmt.Errorf("logging query incomplete: repeated page token")
+		}
+		seen[page.NextPageToken] = true
 		body["pageToken"] = page.NextPageToken
 	}
 }
@@ -118,7 +180,7 @@ func evaluate(c *http.Client, r Report, a Check, scan bool, info *Evidence) stri
 	info.Allow = reply.AllowPolicyExplanation.AllowAccessState
 	info.Deny = reply.DenyPolicyExplanation.DenyAccessState
 	if scan {
-		info.Findings = inspect(c, reply, r)
+		info.Findings = inspect(c, reply, r, &info.ReadFailed)
 	}
 	if len(reply.Errors) > 0 || reply.OverallAccessState == "" {
 		return "INCOMPLETE"
@@ -191,8 +253,12 @@ func analyze(c *http.Client, e Entry, scan ...bool) Report {
 		allGranted = allGranted && x.Evaluation == "CAN_ACCESS"
 	}
 	switch {
+	case lookupStatus([]Report{r}) != nil:
+		r.Summary = "Inconclusive. Some diagnostic lookups failed or returned partial results."
 	case mismatch:
 		r.Summary = "Recorded and evaluated access differ. Verify caller, condition context and policy history."
+	case unknownDeny(r):
+		r.Summary = "Inconclusive. Effective access could not be verified."
 	case denied:
 		r.Summary = "A denied check was recorded. Verify which checks the operation required."
 	case allGranted:
@@ -200,10 +266,31 @@ func analyze(c *http.Client, e Entry, scan ...bool) Report {
 	case len(r.Checks) > 0:
 		r.Summary = "Inconclusive. Inspect incomplete checks and service-specific denial evidence."
 	}
+	r.NextSteps = nextSteps(r)
 	return r
 }
 
+var partialResults = fmt.Errorf("one or more lookups failed or returned partial results; see report")
+
+func lookupStatus(reports []Report) error {
+	for _, r := range reports {
+		for _, x := range r.Checks {
+			if strings.HasPrefix(x.Evaluation, "ERROR ") || x.Evaluation == "INCOMPLETE" || x.Evidence.ReadFailed {
+				return partialResults
+			}
+		}
+	}
+	return nil
+}
+
 func run(o Options) error {
+	if o.Diagnose {
+		o.Live = true
+		o.Inspect = true
+	}
+	if o.Limit < 0 || o.File != "" && (o.Limit != 0 || o.Resource != "") {
+		return fmt.Errorf("use --limit (nonnegative) and --resource with --project only")
+	}
 	if o.Inspect && !o.Live {
 		return fmt.Errorf("--inspect-deny requires --evaluate")
 	}
@@ -216,11 +303,14 @@ func run(o Options) error {
 	var c *http.Client
 	if o.Project != "" || o.Live {
 		var err error
-		c, err = google.DefaultClient(context.Background(), "https://www.googleapis.com/auth/cloud-platform")
+		c, err = cloudClient(context.Background())
 		if err != nil {
 			return err
 		}
 		c.Timeout = 30 * time.Second
+		if o.Inspect {
+			c.Transport = newScanTransport(c.Transport)
+		}
 	}
 	entries, err := readEntries(c, o)
 	if err != nil {
@@ -240,38 +330,48 @@ func run(o Options) error {
 		fmt.Fprintln(os.Stderr, "No matching code-7 entries visible. Check scope, retention and log availability.")
 	}
 	if o.Format == "json" {
-		return json.NewEncoder(os.Stdout).Encode(reports)
-	}
-	for _, r := range reports {
-		fmt.Printf("\nDENIED %q  id=%q  caller=%q\n%q %q target=%q requestTime=%q\n", r.Timestamp, r.InsertID, r.Caller, r.Service, r.Method, r.Target, r.RequestTime)
-		for _, x := range r.Checks {
-			fmt.Printf("  %q %q\n    recorded=%s evaluated=%q  %s\n", x.Permission, x.Resource, x.Recorded, x.Evaluation, x.Finding)
-			if x.Evidence.Allow != "" || x.Evidence.Deny != "" {
-				fmt.Printf("    allow=%q deny=%q\n", x.Evidence.Allow, x.Evidence.Deny)
-			}
-			for _, note := range x.Evidence.Findings {
-				fmt.Printf("    %q\n", note)
-			}
+		if err := json.NewEncoder(os.Stdout).Encode(reports); err != nil {
+			return err
 		}
-		fmt.Println(r.Summary)
+		return lookupStatus(reports)
 	}
-	return nil
+	if o.Verbose {
+		printReports(os.Stdout, reports)
+	} else {
+		printSummary(os.Stdout, reports)
+	}
+	return lookupStatus(reports)
 }
+
+var version = "dev"
 
 func main() {
 	var o Options
-	root := &cobra.Command{Use: "iam-detective", SilenceUsage: true}
+	root := &cobra.Command{Use: "iam-detective", Version: version, SilenceUsage: true, SilenceErrors: true}
 	cmd := &cobra.Command{Use: "investigate", Short: "Compare recorded denials with optional current IAM evaluations", Args: cobra.NoArgs, RunE: func(*cobra.Command, []string) error { return run(o) }}
 	f := cmd.Flags()
+	f.IntVar(&o.Limit, "limit", 0, "maximum number of newest project entries (0 for all)")
+	f.StringVar(&o.Resource, "resource", "", "exact audit resource name in project mode")
 	f.StringVar(&o.File, "file", "", "JSON array of exported Cloud Logging entries")
 	f.StringVar(&o.Project, "project", "", "read Cloud Logging for this project")
 	f.StringVar(&o.Principal, "principal", "", "exact principal email")
 	f.DurationVar(&o.Last, "last", time.Hour, "project lookback")
+	f.BoolVar(&o.Diagnose, "diagnose", false, "evaluate access and investigate deny policies and current group exceptions, including unknown decisions")
+	f.BoolVarP(&o.Verbose, "verbose", "v", false, "show per-event evidence and full identities")
 	f.BoolVar(&o.Live, "evaluate", false, "send supported checks to Policy Troubleshooter v3 using ADC")
 	f.BoolVar(&o.Inspect, "inspect-deny", false, "read current IAM deny rules and check group membership via Cloud Identity")
 	f.StringVar(&o.Format, "format", "text", "text or json")
-	root.AddCommand(cmd)
+	root.AddCommand(cmd, doctorCommand())
 	if root.Execute() != nil {
 		os.Exit(1)
 	}
+}
+
+func unknownDeny(r Report) bool {
+	for _, x := range r.Checks {
+		if strings.Contains(x.Evidence.Deny, "UNKNOWN") {
+			return true
+		}
+	}
+	return false
 }

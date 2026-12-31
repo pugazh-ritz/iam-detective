@@ -2,3 +2,9 @@
 *.log
 *.json
 !testdata/incident.json
+
+/dist/
+*.exe
+.env*
+*.pem
+*.key

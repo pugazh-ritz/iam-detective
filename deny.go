@@ -25,6 +25,7 @@ type explanation struct {
 }
 
 type Evidence struct {
+	ReadFailed  bool
 	Allow, Deny string
 	Findings    []string
 }
@@ -128,7 +129,9 @@ func inspectRule(c *http.Client, p policy, r rule, permission, caller, event str
 var scope = regexp.MustCompile(`^//cloudresourcemanager\.googleapis\.com/(projects|folders|organizations)/[a-zA-Z0-9_-]+$`)
 var policyID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func inspectScope(c *http.Client, resource, permission, caller, event string) []string {
+func inspectScope(c *http.Client, resource, permission, caller, event string) ([]string, bool) {
+	failed := false
+	seen := map[string]bool{}
 	base := "https://iam.googleapis.com/v2/policies/" + url.PathEscape(strings.TrimPrefix(resource, "//")) + "/denypolicies"
 	next := base
 	notes := []string{}
@@ -138,16 +141,18 @@ func inspectScope(c *http.Client, resource, permission, caller, event string) []
 			NextPageToken string
 		}
 		if err := read(c, next, &page); err != nil {
-			return append(notes, resource+" list incomplete: "+err.Error())
+			return append(notes, resource+" list incomplete: "+err.Error()), true
 		}
 		for _, item := range page.Policies {
 			id := item.Name[strings.LastIndex(item.Name, "/")+1:]
 			if !policyID.MatchString(id) {
+				failed = true
 				notes = append(notes, "Unrecognized policy ID")
 				continue
 			}
 			var p policy
 			if err := read(c, base+"/"+id, &p); err != nil {
+				failed = true
 				notes = append(notes, resource+"/"+id+" unreadable: "+err.Error())
 				continue
 			}
@@ -160,15 +165,19 @@ func inspectScope(c *http.Client, resource, permission, caller, event string) []
 		if page.NextPageToken == "" {
 			break
 		}
+		if seen[page.NextPageToken] {
+			return append(notes, resource+" list incomplete: repeated page token"), true
+		}
+		seen[page.NextPageToken] = true
 		next = base + "?pageToken=" + url.QueryEscape(page.NextPageToken)
 	}
 	if len(notes) == 0 {
 		notes = append(notes, resource+" no permission match in returned rules")
 	}
-	return notes
+	return notes, failed
 }
 
-func inspect(c *http.Client, v explanation, r Report) []string {
+func inspect(c *http.Client, v explanation, r Report, failed *bool) []string {
 	permission := v.AccessTuple.PermissionFqdn
 	if permission == "" {
 		return []string{"Missing canonical permission. Policy scan skipped."}
@@ -180,7 +189,9 @@ func inspect(c *http.Client, v explanation, r Report) []string {
 			return
 		}
 		seen[name] = true
-		notes = append(notes, inspectScope(c, name, permission, r.Caller, r.Timestamp)...)
+		messages, incomplete := inspectScope(c, name, permission, r.Caller, r.Timestamp)
+		*failed = *failed || incomplete
+		notes = append(notes, messages...)
 	}
 	for _, p := range v.AllowPolicyExplanation.ExplainedPolicies {
 		visit(p.FullResourceName)
