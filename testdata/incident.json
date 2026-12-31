@@ -1,0 +1,16 @@
+[{
+  "insertId": "synthetic-01",
+  "timestamp": "2026-01-01T10:00:01Z",
+  "protoPayload": {
+    "status": {"code": 7},
+    "authenticationInfo": {"principalEmail": "example@example.com"},
+    "requestMetadata": {"requestAttributes": {"time": "2026-01-01T10:00:00Z"}},
+    "serviceName": "compute.googleapis.com",
+    "methodName": "v1.compute.instances.insert",
+    "resourceName": "projects/demo/zones/us-central1-a/instances/test",
+    "authorizationInfo": [
+      {"resource": "//cloudresourcemanager.googleapis.com/projects/demo", "permission": "compute.instances.create", "granted": true},
+      {"resource": "//iam.googleapis.com/projects/demo/serviceAccounts/app@demo.iam.gserviceaccount.com", "permission": "iam.serviceAccounts.actAs", "granted": false}
+    ]
+  }
+}]

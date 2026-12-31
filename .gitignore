@@ -1,0 +1,4 @@
+/iam-detective
+*.log
+*.json
+!testdata/incident.json
